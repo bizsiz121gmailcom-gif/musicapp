@@ -508,5 +508,403 @@
   function render() {
     const sel = $("#listSelect");
     sel.innerHTML = state.lists
-      .map((l) => `<o# musicapp
+      .map((l) => `<option value="${l.id}">${esc(l.name)} (${l.tracks.length})</option>`).join("");
+    sel.value = state.activeId;
 
+    const l = activeList();
+    $("#delList").disabled = state.lists.length < 2;
+    $("#empty").style.display = l.tracks.length ? "none" : "block";
+
+    const q = state.query.trim().toLowerCase();
+    const rows = l.tracks
+      .map((t, i) => ({ t, i }))
+      .filter(({ t }) => (!state.onlyFavs || t.fav) &&
+        (!q || `${t.title} ${t.artist || ""} ${t.tag || ""}`.toLowerCase().includes(q)));
+    $("#tracks").innerHTML = rows.length ? rows.map(({ t, i }) => {
+      const on = state.play.listId === l.id && state.play.index === i;
+      const badge = t.tag || (t.type === "yt" ? "YouTube" : "File");
+      return `
+        <li class="track ${on ? "on" : ""}">
+          <button class="t-play" type="button" data-play="${i}">
+            <span class="idx">${on && state.playing ? "♪" : i + 1}</span>
+            <span class="t-meta">
+              <span class="t-name">${esc(t.title)}</span>
+              ${t.artist ? `<span class="t-artist">${esc(t.artist)}</span>` : ""}
+            </span>
+            <span class="badge">${esc(badge)}</span>
+          </button>
+          <button class="fav ${t.fav ? "on" : ""}" type="button" data-fav="${i}" aria-pressed="${!!t.fav}" aria-label="Favorite ${esc(t.title)}">♥</button>
+          <button class="t-del" type="button" data-del="${i}" aria-label="Remove ${esc(t.title)}">×</button>
+        </li>`;
+    }).join("") : (l.tracks.length ? '<li class="nomatch">No songs match.</li>' : "");
+    $("#favFilter").classList.toggle("on", state.onlyFavs);
+
+    const t = nowTrack();
+    $("#title").textContent = t ? t.title : "Your Music. Your Mood. Your World.";
+    $("#sub").textContent = t
+      ? (t.type === "yt" ? "Playing from YouTube · the visualizer reacts to local files only" : (t.artist || "Local file"))
+      : "Press Play and Feel the Music!";
+    $("#npTitle").textContent = t ? t.title : "Nothing playing";
+    $("#npSub").textContent = t ? l.name : "Select a track to start";
+    $("#playBtn").innerHTML = state.playing ? ICON_PAUSE : ICON_PLAY;
+    $("#playBtn").setAttribute("aria-label", state.playing ? "Pause" : "Play");
+    for (const [id, on] of [["#shuffleBtn", state.shuffle], ["#repeatBtn", state.repeat]]) {
+      $(id).classList.toggle("on", on);
+      $(id).setAttribute("aria-pressed", String(on));
+    }
+  }
+
+  // ---------- Visualizer ----------
+  const cv = $("#viz");
+  const g = cv.getContext("2d");
+  const BARS = 64;
+  const bars = new Float32Array(BARS);
+  let W = 0, H = 0, bass = 0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const r = cv.getBoundingClientRect();
+    W = r.width; H = r.height;
+    cv.width = W * dpr; cv.height = H * dpr;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function frame() {
+    requestAnimationFrame(frame);
+    g.clearRect(0, 0, W, H);
+
+    const live = analyser && state.mode === "local" && state.playing && !audio.paused;
+    let targetBass = 0;
+
+    if (live) {
+      analyser.getByteFrequencyData(freqData);
+      analyser.getByteTimeDomainData(timeData);
+      const bins = freqData.length;
+      for (let i = 0; i < BARS; i++) {
+        // Logarithmic-style mapping so bass and treble get comparable space
+        const idx = Math.min(bins - 1, 1 + Math.floor(Math.pow(i / BARS, 2) * bins * 0.6));
+        const target = freqData[idx] / 255;
+        bars[i] += (target - bars[i]) * (target > bars[i] ? 0.55 : 0.12);
+      }
+      for (let i = 1; i <= 6; i++) targetBass += freqData[i];
+      targetBass /= 6 * 255;
+    } else {
+      for (let i = 0; i < BARS; i++) bars[i] *= 0.92;
+    }
+
+    bass += (targetBass - bass) * 0.3;
+    document.documentElement.style.setProperty("--bass", bass.toFixed(3));
+
+    // Frequency bars rising from the bottom edge
+    const gap = 2;
+    const bw = Math.max(1, (W - gap * (BARS - 1)) / BARS);
+    const grad = g.createLinearGradient(0, H, 0, H * 0.2);
+    grad.addColorStop(0, "#ff3d9a");
+    grad.addColorStop(0.6, "#8b5cff");
+    grad.addColorStop(1, "#3ef0ff");
+    g.fillStyle = grad;
+    for (let i = 0; i < BARS; i++) {
+      const h = Math.max(2, bars[i] * H * 0.62);
+      g.fillRect(i * (bw + gap), H - h, bw, h);
+    }
+
+    // Live waveform line
+    g.lineWidth = 2;
+    g.strokeStyle = live ? "#3ef0ff" : "rgba(111, 120, 144, .35)";
+    g.shadowColor = "#3ef0ff";
+    g.shadowBlur = live ? 14 : 0;
+    g.beginPath();
+    if (live) {
+      const n = timeData.length;
+      for (let i = 0; i < n; i += 2) {
+        const x = (i / n) * W;
+        const y = H * 0.42 + ((timeData[i] - 128) / 128) * H * 0.18;
+        if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+    } else {
+      g.moveTo(0, H * 0.42);
+      g.lineTo(W, H * 0.42);
+    }
+    g.stroke();
+    g.shadowBlur = 0;
+  }
+
+  // ---------- Seek / volume ----------
+  let seekDragging = false;
+  const seek = $("#seek");
+  seek.addEventListener("pointerdown", () => { seekDragging = true; });
+  window.addEventListener("pointerup", () => { seekDragging = false; });
+  seek.addEventListener("input", () => {
+    if (state.mode === "local" && isFinite(audio.duration)) {
+      audio.currentTime = (seek.value / 1000) * audio.duration;
+      $("#cur").textContent = fmt(audio.currentTime);
+    }
+  });
+  $("#vol").addEventListener("input", (e) => { audio.volume = e.target.valueAsNumber; });
+
+  // ---------- Events ----------
+  $("#playBtn").addEventListener("click", togglePlay);
+  $("#nextBtn").addEventListener("click", () => step(1));
+  $("#prevBtn").addEventListener("click", () => {
+    if (state.mode === "local" && audio.currentTime > 3) audio.currentTime = 0;
+    else step(-1);
+  });
+  $("#shuffleBtn").addEventListener("click", () => { state.shuffle = !state.shuffle; render(); });
+  $("#repeatBtn").addEventListener("click", () => { state.repeat = !state.repeat; render(); });
+
+  $("#fileInput").addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
+
+  $("#ytForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = $("#ytUrl");
+    if (addYouTube(input.value.trim())) input.value = "";
+  });
+
+  $("#listSelect").addEventListener("change", (e) => { state.activeId = e.target.value; render(); });
+  $("#newList").addEventListener("click", newPlaylist);
+  $("#delList").addEventListener("click", deletePlaylist);
+
+  $("#tracks").addEventListener("click", (e) => {
+    const p = e.target.closest("[data-play]");
+    const d = e.target.closest("[data-del]");
+    const f = e.target.closest("[data-fav]");
+    if (d) removeTrack(Number(d.dataset.del));
+    else if (f) {
+      const t = activeList().tracks[Number(f.dataset.fav)];
+      t.fav = !t.fav;
+      render();
+    } else if (p) playAt(state.activeId, Number(p.dataset.play));
+  });
+  $("#search").addEventListener("input", (e) => { state.query = e.target.value; render(); });
+  $("#favFilter").addEventListener("click", () => { state.onlyFavs = !state.onlyFavs; render(); });
+
+  // Drag and drop files anywhere on the page
+  const stage = $("#stage");
+  window.addEventListener("dragover", (e) => { e.preventDefault(); stage.classList.add("drag"); });
+  window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) stage.classList.remove("drag"); });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    stage.classList.remove("drag");
+    if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+  });
+
+  // Space toggles playback unless the user is typing or on a control
+  document.addEventListener("keydown", (e) => {
+    if (e.code !== "Space" || e.target.closest("input, textarea, select, button")) return;
+    e.preventDefault();
+    togglePlay();
+  });
+
+  window.addEventListener("resize", resize);
+
+  // ---------- Starter tracks (original, synthesized in the browser) ----------
+  // Public-domain melodies (short excerpts, approximated) rendered as synthesized arrangements.
+  // Original tracks are newly composed here. Melody format: "NoteOctave:beats", "R:beats" for rests.
+  const LIBRARY = [
+    { title: "Moonlight Sonata", artist: "Beethoven · synthesized", tag: "Public domain", bpm: 66, mode: "piano", bars: 8,
+      chords: [[277.2, 329.6, 415.3], [220, 277.2, 329.6], [185, 220, 277.2], [164.8, 207.7, 246.9]],
+      bass: [69.3, 55, 92.5, 82.4],
+      melody: "E4:1 G#4:1 C#5:1 E4:1 G#4:1 C#5:1 E5:2 C#5:.5 A4:.5 G#4:1" },
+    { title: "Für Elise", artist: "Beethoven · synthesized", tag: "Public domain", bpm: 110, mode: "piano", bars: 8,
+      chords: [[220, 261.6, 329.6], [164.8, 207.7, 246.9], [220, 261.6, 329.6], [164.8, 207.7, 246.9]],
+      bass: [55, 41.2, 55, 41.2],
+      melody: "E5:.5 D#5:.5 E5:.5 D#5:.5 E5:.5 B4:.5 D5:.5 C5:.5 A4:1 C4:.5 E4:.5 A4:.5 B4:1 E4:.5 G#4:.5 B4:.5 C5:1" },
+    { title: "Canon in D", artist: "Pachelbel · synthesized", tag: "Public domain", bpm: 72, mode: "piano", bars: 8,
+      chords: [[146.8, 185, 220], [110, 138.6, 164.8], [123.5, 146.8, 185], [196, 246.9, 293.7]],
+      bass: [73.4, 55, 61.7, 98],
+      melody: "F#5:2 E5:2 D5:2 C#5:2 B4:2 A4:2 B4:2 C#5:2" },
+    { title: "Clair de Lune", artist: "Debussy · synthesized", tag: "Public domain", bpm: 60, mode: "piano", bars: 8,
+      chords: [[277.2, 349.2, 415.3], [207.7, 261.6, 311.1], [185, 233.1, 277.2], [233.1, 277.2, 349.2]],
+      bass: [138.6, 103.8, 92.5, 116.5],
+      melody: "Db5:2 Ab4:1 Db5:1 F5:2 Eb5:1 Db5:1 Ab4:2 Db5:2" },
+    { title: "Greensleeves", artist: "Traditional · synthesized", tag: "Public domain", bpm: 90, mode: "piano", bars: 8,
+      chords: [[220, 261.6, 329.6], [196, 246.9, 293.7], [174.6, 220, 261.6], [164.8, 207.7, 246.9]],
+      bass: [55, 49, 43.65, 41.2],
+      melody: "A4:1.5 C5:.5 D5:1 E5:.5 F5:1 E5:.5 D5:1 B4:1.5 G4:.5 A4:1 B4:1 C5:1 A4:1 A4:1" },
+    { title: "Neon Dreams", artist: "Electronic", tag: "Original", bpm: 124, mode: "beat", bars: 8,
+      chords: [[146.8, 174.6, 220], [233.1, 293.7, 349.2], [174.6, 220, 261.6], [130.8, 164.8, 196]],
+      bass: [73.4, 58.27, 87.3, 65.4],
+      melody: "D5:1 F5:1 A5:2 G5:1 F5:1 D5:2" },
+    { title: "Midnight Journey", artist: "Chill", tag: "Original", bpm: 90, mode: "piano", bars: 8,
+      chords: [[261.6, 329.6, 392], [220, 261.6, 329.6], [174.6, 220, 261.6], [196, 246.9, 293.7]],
+      bass: [65.4, 55, 43.65, 49],
+      melody: "E5:1 D5:1 C5:2 B4:2 A4:2" },
+    { title: "Lost in the Stars", artist: "Ambient", tag: "Original", bpm: 70, mode: "ambient", bars: 8,
+      chords: [[174.6, 220, 261.6], [146.8, 174.6, 220], [233.1, 293.7, 349.2], [130.8, 164.8, 196]],
+      bass: [87.3, 73.4, 58.27, 65.4] },
+    { title: "Digital Heart", artist: "Synthwave", tag: "Original", bpm: 102, mode: "beat", bars: 8,
+      chords: [[164.8, 196, 246.9], [130.8, 164.8, 196], [146.8, 185, 220], [123.5, 146.8, 185]],
+      bass: [41.2, 65.4, 73.4, 61.7],
+      melody: "E5:1 G5:1 B5:2 A5:1 G5:1 E5:2" },
+    { title: "Endless Sky", artist: "Piano", tag: "Original", bpm: 84, mode: "piano", bars: 8,
+      chords: [[261.6, 329.6, 392], [196, 246.9, 293.7], [220, 261.6, 329.6], [174.6, 220, 261.6]],
+      bass: [65.4, 49, 55, 43.65],
+      melody: "G5:2 E5:1 C5:1 D5:2 E5:1 G5:1 A5:2 G5:2" },
+    { title: "Yalla Dance", artist: "Uzbek folk style · original", tag: "Folk style", bpm: 120, mode: "beat", bars: 8,
+      chords: [[146.8, 174.6, 220], [130.8, 164.8, 196], [233.1, 293.7, 349.2], [220, 277.2, 329.6]],
+      bass: [73.4, 65.4, 58.27, 55],
+      melody: "D5:.5 E5:.5 F5:1 A5:.5 G5:.5 F5:.5 E5:.5 D5:1 C5:1 D5:.5 F5:.5 E5:1 D5:1 R:1" },
+    { title: "Dutar Evening", artist: "Uzbek folk style · original", tag: "Folk style", bpm: 76, mode: "piano", bars: 8,
+      chords: [[220, 261.6, 329.6], [146.8, 174.6, 220], [164.8, 207.7, 246.9], [220, 261.6, 329.6]],
+      bass: [55, 73.4, 41.2, 55],
+      melody: "A4:1 C5:.5 D5:.5 E5:1 F5:.5 E5:.5 D5:1 C5:1 A4:2 G#4:1 A4:1" },
+    { title: "Spring Lazgi", artist: "Uzbek folk style · original", tag: "Folk style", bpm: 132, mode: "beat", bars: 8,
+      chords: [[196, 246.9, 293.7], [164.8, 196, 246.9], [130.8, 164.8, 196], [146.8, 185, 220]],
+      bass: [49, 41.2, 65.4, 73.4],
+      melody: "G5:.5 A5:.5 B5:1 D5:.5 E5:.5 G5:1 A5:.5 B5:.5 D6:1 B5:1 G5:1" },
+  ];
+
+  const NOTE_SEMI = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  function parseMelody(s) {
+    let beat = 0;
+    const notes = [];
+    for (const tok of s.split(" ")) {
+      const [name, d] = tok.split(":");
+      const dur = parseFloat(d);
+      if (name !== "R") {
+        const m = name.match(/^([A-G])([#b]?)(\d)$/);
+        if (!m) throw new Error(`Bad note: ${name}`);
+        const alter = m[2] === "#" ? 1 : m[2] === "b" ? -1 : 0;
+        const midi = (Number(m[3]) + 1) * 12 + NOTE_SEMI[m[1]] + alter;
+        notes.push({ f: 440 * Math.pow(2, (midi - 69) / 12), b: beat, d: dur });
+      }
+      beat += dur;
+    }
+    return { notes, span: beat };
+  }
+
+  async function renderStarter(t) {
+    const sr = 44100, beat = 60 / t.bpm, bars = t.bars || 8;
+    const ctx = new OfflineAudioContext(2, Math.ceil(sr * beat * 4 * bars), sr);
+    const master = ctx.createGain();
+    master.gain.value = 0.7;
+    master.connect(ctx.destination);
+
+    const noise = ctx.createBuffer(1, sr, sr);
+    const nd = noise.getChannelData(0);
+    for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+
+    // Shape a node with a decaying envelope, then send it to the master bus
+    const env = (node, t0, peak, dur) => {
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(peak, t0);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      node.connect(g);
+      g.connect(master);
+    };
+    const tone = (type, freq, t0, dur, peak, cutoff) => {
+      const o = ctx.createOscillator();
+      o.type = type;
+      o.frequency.value = freq;
+      const f = ctx.createBiquadFilter();
+      f.type = "lowpass";
+      f.frequency.value = cutoff;
+      o.connect(f);
+      env(f, t0, peak, dur);
+      o.start(t0);
+      o.stop(t0 + dur + 0.05);
+    };
+    const kick = (t0) => {
+      const o = ctx.createOscillator();
+      o.frequency.setValueAtTime(140, t0);
+      o.frequency.exponentialRampToValueAtTime(42, t0 + 0.15);
+      env(o, t0, 0.9, 0.45);
+      o.start(t0);
+      o.stop(t0 + 0.5);
+    };
+    const noiseHit = (t0, type, freq, peak, dur) => {
+      const s = ctx.createBufferSource();
+      s.buffer = noise;
+      const f = ctx.createBiquadFilter();
+      f.type = type;
+      f.frequency.value = freq;
+      s.connect(f);
+      env(f, t0, peak, dur);
+      s.start(t0, Math.random() * 0.5);
+      s.stop(t0 + dur + 0.05);
+    };
+
+    for (let b = 0; b < bars; b++) {
+      const bar = b * 4 * beat, ci = b % 4;
+      const chord = t.chords[ci], bassF = t.bass[ci];
+      chord.forEach((f) => tone("triangle", f, bar, beat * 4, 0.05, 1800));             // pad
+      if (t.mode === "beat") {
+        for (let e = 0; e < 8; e++) tone("sawtooth", bassF, bar + e * beat / 2, beat / 2, 0.18, 500);
+        for (let s = 0; s < 16; s++) tone("square", chord[s % 3] * 2, bar + s * beat / 4, beat / 4, 0.03, 2500);
+        for (let k = 0; k < 4; k++) {
+          const t0 = bar + k * beat;
+          kick(t0);
+          if (k === 1 || k === 3) noiseHit(t0, "bandpass", 1800, 0.35, 0.18);
+        }
+        for (let h = 0; h < 8; h++) noiseHit(bar + h * beat / 2, "highpass", 7000, 0.08, 0.05);
+      } else if (t.mode === "piano") {
+        for (let k = 0; k < 4; k++) {
+          const t0 = bar + k * beat;
+          chord.forEach((f, j) => tone("triangle", f, t0 + j * 0.03, beat * 1.8, 0.1, 4000));
+          if (k % 2 === 0) tone("sine", bassF, t0, beat * 1.5, 0.22, 400);
+        }
+      }
+    }
+    if (t.melody) {
+      const { notes, span } = parseMelody(t.melody);
+      for (let off = 0; off < bars * 4; off += span) {
+        notes.forEach((n) => {
+          const s = off + n.b;
+          if (s < bars * 4) tone("triangle", n.f, s * beat, n.d * beat * 0.9, 0.14, 3500);
+        });
+      }
+    }
+    return ctx.startRendering();
+  }
+
+  // Encode an AudioBuffer as a 16-bit PCM WAV blob so it plays through the normal file path
+  function toWav(buf) {
+    const ch = buf.numberOfChannels, len = buf.length, sr = buf.sampleRate, bytes = len * ch * 2;
+    const view = new DataView(new ArrayBuffer(44 + bytes));
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, "RIFF"); view.setUint32(4, 36 + bytes, true); str(8, "WAVE"); str(12, "fmt ");
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, ch, true);
+    view.setUint32(24, sr, true); view.setUint32(28, sr * ch * 2, true);
+    view.setUint16(32, ch * 2, true); view.setUint16(34, 16, true);
+    str(36, "data"); view.setUint32(40, bytes, true);
+    const chans = [...Array(ch)].map((_, c) => buf.getChannelData(c));
+    let o = 44;
+    for (let i = 0; i < len; i++) {
+      for (let c = 0; c < ch; c++) {
+        const s = Math.max(-1, Math.min(1, chans[c][i]));
+        view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        o += 2;
+      }
+    }
+    return new Blob([view], { type: "audio/wav" });
+  }
+
+  async function addStarterTracks() {
+    const list = state.lists[0];
+    let failed = 0;
+    for (const t of LIBRARY) {
+      showMsg(`Preparing ${t.title}…`);
+      try {
+        const buf = await renderStarter(t);
+        list.tracks.push({
+          id: uid(), type: "local", title: t.title, artist: t.artist, tag: t.tag, fav: false,
+          url: URL.createObjectURL(toWav(buf)),
+        });q              
+      } catch (err) {
+        failed++;
+        console.error(`Could not prepare ${t.title}:`, err);
+      }
+      render();          
+    }
+    showMsg(failed ? `${failed} track(s) could not be prepared. Check the console.` : "Library is ready. Press Play!");
+  }
+
+  // ---------- Init ----------
+  resize();
+  render();
+  requestAnimationFrame(frame);
+  addStarterTracks();
+})();
+</script>
+</body>
+</html>
